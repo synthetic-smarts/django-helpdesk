@@ -80,32 +80,75 @@ jobs:
           # whole history (synthetic-smarts#7068: run 4686 spent 102 s on that for one
           # promotion-journal row). A copy with no refs yet takes the whole history. The tips'
           # commits come from Forgejo, which holds every commit the copy was given, beside the
-          # runner; one Forgejo lacks (a diverged copy, a moved tag) comes from the copy, whose
-          # snapshots cross the internet (run 4812 took 66 s reading both from GitHub).
-          git ls-remote "$COPY_URL" $(for s in $REFSPECS; do printf '%s ' "${s%%:*}"; done) 'refs/tags/*' \
-            | { grep -v '\^{}$' || true; } | awk '{print "+" $1 ":refs/copy/" substr($2, 6)}' > "$work/tips"
+          # runner (run 4812 took 66 s reading both from GitHub).
+          heads="$(for s in $REFSPECS; do printf '%s ' "${s%%:*}"; done)"
+          git ls-remote "$COPY_URL" $heads 'refs/tags/*' | { grep -v '\^{}$' || true; } | sort > "$work/copy-refs"
+          awk '{print "+" $1 ":refs/copy/" substr($2, 6)}' "$work/copy-refs" > "$work/tips"
+
+          # A copy already equal to Forgejo takes nothing: the schedule runs every 15 minutes
+          # whether or not anything moved, and each run read the tips' whole trees from Forgejo
+          # in Azure across the internet to the office (synthetic-smarts#9429).
+          git ls-remote "$SOURCE_URL" $heads 'refs/tags/*' | { grep -v '\^{}$' || true; } | sort > "$work/source-refs"
+          if [ -s "$work/source-refs" ] && cmp -s "$work/source-refs" "$work/copy-refs"; then
+            echo "github-copy: $(awk 'END { print NR }' "$work/source-refs") refs already equal on the GitHub copy; nothing fetched"
+            exit 0
+          fi
+
+          # The tips cross as commits and trees only (a promisor remote, blob:none): every file
+          # they hold is already on the copy, and the design tip alone was 235 MB of contents
+          # (synthetic-smarts#9429). The fetch after them takes every object the copy lacks in
+          # full, and the push sends whole objects (--no-thin), never a delta against a tip
+          # file this repository does not hold.
+          git remote add forgejo "$SOURCE_URL"
+          # A tip Forgejo does not hold (a copy that diverged, a tag moved on Forgejo) cannot be
+          # pushed over without --force, so the run ends here with nothing fetched. Such a run
+          # read the tips from the copy, took the whole history from Forgejo (202 + 67 MB for
+          # synsmarts-deploy) and then refused: 36 runs, about 10 GB, in 2026-11-28 07:33-08:27Z
+          # (synthetic-smarts#9429, run 42559). The second attempt covers a dropped connection.
           tips_from=none
           if [ -s "$work/tips" ]; then
-            if git fetch -q --no-tags --depth=1 "$SOURCE_URL" $(cat "$work/tips") 2>/dev/null; then
-              tips_from=Forgejo
-            else
-              awk -F'[+:]' '{print "+refs/" substr($3, 11) ":" $3}' "$work/tips" > "$work/tip-refs"
-              git fetch -q --no-tags --depth=1 "$COPY_URL" $(cat "$work/tip-refs")
-              tips_from="the copy"
+            if ! git fetch -q --no-tags --depth=1 --filter=blob:none forgejo $(cat "$work/tips") 2>/dev/null \
+                && ! git fetch -q --no-tags --depth=1 --filter=blob:none forgejo $(cat "$work/tips"); then
+              echo "github-copy: the GitHub copy holds a commit Forgejo does not (a diverged copy or a moved tag), so the push would refuse; nothing fetched. Copy refs that differ from Forgejo:" >&2
+              comm -23 "$work/copy-refs" "$work/source-refs" >&2
+              exit 1
             fi
+            tips_from=Forgejo
           fi
           mark "read $(awk 'END { print NR }' "$work/tips") copy tips from $tips_from"
+          echo "github-copy: the copy tips hold $(objects) objects"
           before="$(objects)"
-          git fetch -q --no-tags "$SOURCE_URL" $REFSPECS '+refs/tags/*:refs/tags/*'
+          git fetch -q --no-tags --no-filter forgejo $REFSPECS '+refs/tags/*:refs/tags/*'
           mark "fetched $(( $(objects) - before )) objects from Forgejo"
 
+          # A ref can move onto another copy tip, which sits here one commit deep with no
+          # parents, so the push cannot see the ref's own copy tip below it and refuses a
+          # fast-forward (synthetic-smarts#8055: synsmarts main-green moved onto the copy's
+          # main tip, and runs 3950 and 3960 fetched 0 objects and refused). Deepen until each
+          # ref descends from its copy tip; a copy that diverged still refuses at the push.
+          for s in $REFSPECS; do
+            ref="${s%%:*}"
+            tip="$(git rev-parse -q --verify "refs/copy/${ref#refs/}^{commit}")" || continue
+            deepen=16
+            while [ "$(git rev-parse --is-shallow-repository)" = true ] \
+                && ! git merge-base --is-ancestor "$tip" "$ref"; do
+              if [ "$deepen" -gt 4096 ]; then
+                git fetch -q --no-tags --unshallow --filter=blob:none forgejo $REFSPECS || true
+                break
+              fi
+              git fetch -q --no-tags --deepen="$deepen" --filter=blob:none forgejo $REFSPECS
+              mark "deepened $ref by $deepen toward its copy tip"
+              deepen=$((deepen * 4))
+            done
+          done
+
           # Never --force, never --prune: a copy that diverged refuses, and the job fails.
-          git push -q --porcelain "$COPY_URL" $REFSPECS 'refs/tags/*:refs/tags/*'
+          git push -q --porcelain --no-thin "$COPY_URL" $REFSPECS 'refs/tags/*:refs/tags/*'
           mark "pushed"
 
           # Tip comparison: every pushed ref on the copy equals Forgejo's.
           git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags | sort > "$work/forgejo"
-          git ls-remote "$COPY_URL" $(for s in $REFSPECS; do printf '%s ' "${s%%:*}"; done) 'refs/tags/*' \
+          git ls-remote "$COPY_URL" $heads 'refs/tags/*' \
             | { grep -v '\^{}$' || true; } | awk '{print $1" "$2}' | sort > "$work/github"
           if ! diff -u "$work/forgejo" "$work/github"; then
             echo "github-copy: the GitHub copy differs from Forgejo" >&2
