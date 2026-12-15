@@ -1,7 +1,7 @@
 import logging
 from django.contrib.auth import get_user_model
 from django.core import mail
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from helpdesk import settings as helpdesk_settings
 from helpdesk.models import Queue, Ticket
 from helpdesk.forms import TicketForm
@@ -9,6 +9,14 @@ from helpdesk.views.staff import get_user_queues
 from helpdesk.update_ticket import update_ticket
 
 User = get_user_model()
+
+FILTERED_OUT = "update_cc@djangohelpdesk.com"
+FILTER_CALLS = []
+
+
+def refuse_update_cc(ticket, role, email):
+    FILTER_CALLS.append((ticket.pk, role, email))
+    return email != FILTERED_OUT
 
 
 class TicketEmailNotificationTests(TestCase):
@@ -649,3 +657,53 @@ class TicketEmailNotificationTests(TestCase):
                 "HELPDESK_PRIVATE_FOLLOWUP_MEANS_NO_EMAILS",
                 original_setting,
             )
+
+    @override_settings(
+        HELPDESK_NOTIFICATION_RECIPIENT_FILTER=(
+            "tests.test_email_notifications.refuse_update_cc"
+        )
+    )
+    def test_recipient_filter_drops_refused_recipient(self):
+        """A recipient the settings-named filter refuses is not mailed; the rest are."""
+        queue = Queue.objects.get(id=self.queue_public_2.id)
+        queue.new_ticket_cc = self.new_ticket_cc_user.email
+        queue.updated_ticket_cc = self.update_ticket_cc_user.email
+        queue.save()
+        FILTER_CALLS.clear()
+        form = TicketForm(
+            queue_choices=self.queue_choices,
+            data={
+                "title": "Filtered Ticket",
+                "body": "Filtered notifications",
+                "queue": self.queue_public_2.id,
+                "assigned_to": self.assigned_user.id,
+                "submitter_email": self.non_user_submitter_email,
+            },
+        )
+        form.full_clean()
+        ticket = form.save(user=self.creator_user)
+        recipient_list = [email.to[0] for email in self.outbox]
+        self.assertNotIn(FILTERED_OUT, recipient_list)
+        self.assertIn(self.new_ticket_cc_user.email, recipient_list)
+        self.assertIn(self.assigned_user.email, recipient_list)
+        self.assertIn(ticket.submitter_email, recipient_list)
+        self.assertIn((ticket.pk, "ticket_cc", FILTERED_OUT), FILTER_CALLS)
+
+    def test_recipient_filter_unset_mails_everyone(self):
+        """With no filter configured the stock recipients are all mailed."""
+        queue = Queue.objects.get(id=self.queue_public_2.id)
+        queue.updated_ticket_cc = self.update_ticket_cc_user.email
+        queue.save()
+        form = TicketForm(
+            queue_choices=self.queue_choices,
+            data={
+                "title": "Unfiltered Ticket",
+                "body": "Unfiltered notifications",
+                "queue": self.queue_public_2.id,
+                "submitter_email": self.non_user_submitter_email,
+            },
+        )
+        form.full_clean()
+        form.save(user=self.creator_user)
+        recipient_list = [email.to[0] for email in self.outbox]
+        self.assertIn(FILTERED_OUT, recipient_list)

@@ -680,6 +680,11 @@ class Ticket(models.Model):
 
         returns the set of email addresses the notification was delivered to.
 
+        When ``settings.HELPDESK_NOTIFICATION_RECIPIENT_FILTER`` names a
+        callable (``(ticket, role, email) -> bool``), a recipient it answers
+        False for is not mailed, so a deployment can keep a ticket's
+        notifications to the people allowed to read it now. Unset, every
+        recipient is mailed as in stock django-helpdesk.
         """
         recipients = set()
 
@@ -688,10 +693,27 @@ class Ticket(models.Model):
 
         recipients.add(self.queue.email_address)
 
+        # Called bare, as for HELPDESK_STAFF_URL_BUILDER: a misconfigured hook
+        # fails loudly instead of mailing everyone it exists to filter.
+        recipient_filter = getattr(
+            settings, "HELPDESK_NOTIFICATION_RECIPIENT_FILTER", None
+        )
+        if recipient_filter:
+            from django.utils.module_loading import import_string
+
+            recipient_filter = import_string(recipient_filter)
+
         def should_receive(email):
             return email and email not in recipients
 
         def send(role, recipient):
+            if (
+                recipient
+                and recipient_filter
+                and role in roles
+                and not recipient_filter(self, role, recipient)
+            ):
+                return
             if recipient and recipient not in recipients and role in roles:
                 template, context = roles[role]
                 send_templated_mail(
