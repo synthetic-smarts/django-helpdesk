@@ -48,15 +48,18 @@ jobs:
           token="$(python3 - <<'PY'
           import json, os, urllib.parse, urllib.request
           env = os.environ
+          job = "/".join(part for part in (env.get("GITHUB_WORKFLOW"), env.get("GITHUB_JOB")) if part)
+          agent = "synsmarts-forge (github-copy" + (f"; {job}" if job else "") + ")"
           parts = urllib.parse.urlsplit(env["ACTIONS_ID_TOKEN_REQUEST_URL"])
           query = urllib.parse.parse_qsl(parts.query) + [("audience", f"{env['BROKER']}/b/{env['BINDING']}")]
           request = urllib.request.Request(urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query))),
-                                           headers={"Authorization": "bearer " + env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+                                           headers={"Authorization": "bearer " + env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+                                                    "User-Agent": agent})
           with urllib.request.urlopen(request, timeout=30) as response:
               oidc = json.load(response)["value"]
           body = json.dumps({"binding_id": env["BINDING"], "token": oidc}).encode()
           request = urllib.request.Request(env["BROKER"] + "/v1/release", data=body, method="POST",
-                                           headers={"Content-Type": "application/json"})
+                                           headers={"Content-Type": "application/json", "User-Agent": agent})
           with urllib.request.urlopen(request, timeout=30) as response:
               print(json.load(response)["credentials"]["gh_token"])
           PY
