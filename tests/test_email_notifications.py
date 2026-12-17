@@ -3,6 +3,7 @@ from django.contrib.auth import get_user_model
 from django.core import mail
 from django.test import TestCase, override_settings
 from helpdesk import settings as helpdesk_settings
+from helpdesk.lib import safe_template_context
 from helpdesk.models import Queue, Ticket
 from helpdesk.forms import TicketForm
 from helpdesk.views.staff import get_user_queues
@@ -17,6 +18,13 @@ FILTER_CALLS = []
 def refuse_update_cc(ticket, role, email):
     FILTER_CALLS.append((ticket.pk, role, email))
     return email != FILTERED_OUT
+
+
+EXTRA_ADDRESSES = ["subscriber@example.com", FILTERED_OUT]
+
+
+def ticket_extra_recipients(ticket):
+    return list(EXTRA_ADDRESSES)
 
 
 class TicketEmailNotificationTests(TestCase):
@@ -707,3 +715,48 @@ class TicketEmailNotificationTests(TestCase):
         form.save(user=self.creator_user)
         recipient_list = [email.to[0] for email in self.outbox]
         self.assertIn(FILTERED_OUT, recipient_list)
+
+    @override_settings(
+        HELPDESK_TICKET_EXTRA_RECIPIENTS=(
+            "tests.test_email_notifications.ticket_extra_recipients"
+        ),
+        HELPDESK_NOTIFICATION_RECIPIENT_FILTER=(
+            "tests.test_email_notifications.refuse_update_cc"
+        ),
+    )
+    def test_extra_recipients_get_cc_notice_through_filter(self):
+        """Settings-named extra recipients get each ticket_cc notice once, and the
+        recipient filter still drops the ones it refuses."""
+        FILTER_CALLS.clear()
+        update_ticket(
+            self.update_user,
+            self.existing_ticket,
+            comment="A public update the subscribers hear about.",
+            public=True,
+        )
+        recipient_list = [email.to[0] for email in self.outbox]
+        self.assertEqual(recipient_list.count("subscriber@example.com"), 1)
+        self.assertNotIn(FILTERED_OUT, recipient_list)
+        self.assertIn(self.existing_ticket.submitter_email, recipient_list)
+        self.assertIn(
+            (self.existing_ticket.pk, "ticket_cc", FILTERED_OUT), FILTER_CALLS
+        )
+
+    @override_settings(
+        HELPDESK_TICKET_EXTRA_RECIPIENTS=(
+            "tests.test_email_notifications.ticket_extra_recipients"
+        )
+    )
+    def test_extra_recipients_skip_notice_without_cc_role(self):
+        """A notice that names no ticket_cc role mails no extra recipient."""
+        self.existing_ticket.send(
+            {
+                "submitter": (
+                    "updated_submitter",
+                    safe_template_context(self.existing_ticket),
+                )
+            },
+            fail_silently=True,
+        )
+        recipient_list = [email.to[0] for email in self.outbox]
+        self.assertNotIn("subscriber@example.com", recipient_list)

@@ -685,6 +685,12 @@ class Ticket(models.Model):
         False for is not mailed, so a deployment can keep a ticket's
         notifications to the people allowed to read it now. Unset, every
         recipient is mailed as in stock django-helpdesk.
+
+        When ``settings.HELPDESK_TICKET_EXTRA_RECIPIENTS`` names a callable
+        (``ticket -> iterable of email addresses``), every notice that mails
+        the ``ticket_cc`` role also mails those addresses with that role's
+        template, each still asked through the recipient filter, so a
+        deployment can keep its own list of the people on a ticket.
         """
         recipients = set()
 
@@ -702,6 +708,12 @@ class Ticket(models.Model):
             from django.utils.module_loading import import_string
 
             recipient_filter = import_string(recipient_filter)
+
+        extra_recipients = getattr(settings, "HELPDESK_TICKET_EXTRA_RECIPIENTS", None)
+        if extra_recipients:
+            from django.utils.module_loading import import_string
+
+            extra_recipients = import_string(extra_recipients)
 
         def should_receive(email):
             return email and email not in recipients
@@ -733,6 +745,9 @@ class Ticket(models.Model):
         if self.queue.enable_notifications_on_email_events:
             for cc in self.ticketcc_set.all():
                 send("ticket_cc", cc.email_address)
+        if extra_recipients and "ticket_cc" in roles:
+            for address in extra_recipients(self):
+                send("ticket_cc", address)
         return recipients
 
     def _get_assigned_to(self):
