@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "54 * * * *"
 
 # A newer push or schedule queues behind a running copy instead of cancelling it.
 concurrency:
@@ -44,8 +44,11 @@ jobs:
           mark() { now="$(date +%s)"; echo "github-copy: $1 in $((now - since))s"; since="$now"; }
           objects() { git count-objects -v | awk '$1 == "count:" || $1 == "in-pack:" { n += $2 } END { print n + 0 }'; }
 
+          # A step that fails is tried once more after this pause (synthetic-smarts#14783).
+          again() { echo "github-copy: $1 failed and is tried once more" >&2; sleep "${RETRY_PAUSE:-30}"; }
+
           # The mirror App token for this one copy, from the broker (ADR-0315).
-          token="$(python3 - <<'PY'
+          release() { python3 - <<'PY'
           import json, os, urllib.parse, urllib.request
           env = os.environ
           job = "/".join(part for part in (env.get("GITHUB_WORKFLOW"), env.get("GITHUB_JOB")) if part)
@@ -63,13 +66,17 @@ jobs:
           with urllib.request.urlopen(request, timeout=30) as response:
               print(json.load(response)["credentials"]["gh_token"])
           PY
-          )"
+          }
+          token="$(release)" || { again "the mirror token's release"; token="$(release)"; }
           echo "::add-mask::$token"
           revoke() { curl -fsS -o /dev/null -X DELETE -H "Authorization: Bearer $token" \
             -H 'Accept: application/vnd.github+json' "$GITHUB_API/installation/token" || true; rm -rf "$work"; }
           trap revoke EXIT
           mark "mirror token released"
 
+          copy() (
+          set -euo pipefail
+          rm -rf "$work/repo"
           # Tokens reach git through the environment, never argv: the job's own repository
           # token for Forgejo, the mirror App token for the copy.
           git init -q --bare "$work/repo"
@@ -88,7 +95,7 @@ jobs:
           git ls-remote "$COPY_URL" $heads 'refs/tags/*' | { grep -v '\^{}$' || true; } | sort > "$work/copy-refs"
           awk '{print "+" $1 ":refs/copy/" substr($2, 6)}' "$work/copy-refs" > "$work/tips"
 
-          # A copy already equal to Forgejo takes nothing: the schedule runs every 15 minutes
+          # A copy already equal to Forgejo takes nothing: the schedule runs
           # whether or not anything moved, and each run read the tips' whole trees from Forgejo
           # in Azure across the internet to the office (synthetic-smarts#9429).
           git ls-remote "$SOURCE_URL" $heads 'refs/tags/*' | { grep -v '\^{}$' || true; } | sort > "$work/source-refs"
@@ -158,3 +165,10 @@ jobs:
             exit 1
           fi
           echo "github-copy: $(wc -l < "$work/forgejo") refs equal on the GitHub copy"
+          )
+
+          # bash drops errexit inside a command whose status is tested, so the copy runs alone.
+          set +e
+          copy; ended=$?
+          if [ "$ended" -ne 0 ]; then again "the copy"; copy; ended=$?; fi
+          [ "$ended" -eq 0 ]
